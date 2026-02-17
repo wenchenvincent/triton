@@ -494,11 +494,26 @@ def bench_block_scaled(K, block_scale_type="nvfp4", reps=10, warmup_reps=10):
 def show_profile(profile_name):
     import triton.profiler.viewer as proton_viewer
 
-    metric_names = ["time/ms"]
-    metric_names = ["tflop/s"] + metric_names
+    # Only use time metrics for AMD GPUs as they don't provide flops metric
+    if is_hip_cdna4():
+        metric_names = ["time/ms"]
+    else:
+        metric_names = ["time/ms"]
+        metric_names = ["tflop/s"] + metric_names
+
     file_name = f"{profile_name}.hatchet"
-    tree, metrics = proton_viewer.parse(metric_names, file_name)
-    proton_viewer.print_tree(tree, metrics)
+    try:
+        tree, metrics = proton_viewer.parse(metric_names, file_name)
+        proton_viewer.print_tree(tree, metrics)
+    except RuntimeError as e:
+        if "Metric" in str(e) and "not found" in str(e):
+            # Fallback to just time metrics if other metrics not available
+            print(f"Note: Some metrics not available, showing time only")
+            metric_names = ["time/ms"]
+            tree, metrics = proton_viewer.parse(metric_names, file_name)
+            proton_viewer.print_tree(tree, metrics)
+        else:
+            raise
 
 
 @triton.jit
