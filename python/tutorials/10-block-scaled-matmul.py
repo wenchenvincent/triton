@@ -4,9 +4,9 @@ Block Scaled Matrix Multiplication
 This tutorial demonstrates a Triton implementation of block scaled matrix multiplication
 which is generic over FP4 and FP8 formats on NVIDIA and AMD GPUs.
 The tutorial supports OCP microscaling formats such as mxfp4 and mxfp8, and NVIDIA's nvfp4
-(on NVIDIA GPUs) and mxfp4 (on AMD GPUs). These matrix multiplications are hardware-accelerated
+(on NVIDIA GPUs) and mxfp4/mxfp8 (on AMD GPUs). These matrix multiplications are hardware-accelerated
 using fifth-generation Tensor Cores on NVIDIA GPUs with compute capability 10, and by the CDNA4
-matrix cores on AMD GPUs.
+matrix cores on AMD GPUs (gfx950).
 Users can run the tutorial with each of the supported formats by passing the `--format`
 argument and can benchmark the performance of each by specifying matrix dimensions
 and iteration steps.
@@ -138,6 +138,11 @@ def is_hip_cdna4():
 
 def supports_block_scaling():
     return (is_cuda() and torch.cuda.get_device_capability()[0] in [10, 11]) or is_hip_cdna4()
+
+
+def supports_mxfp8_amd():
+    """Check if the current device supports mxfp8 on AMD GPU (gfx950/CDNA4)"""
+    return is_hip_cdna4()  # gfx950 has native mxfp8 support
 
 
 if is_cuda() and torch.cuda.get_device_capability()[0] in [10, 11]:
@@ -629,6 +634,221 @@ def initialize_block_scaled_amd(M, N, K, mfma_nonkdim):
     )
 
 
+def initialize_block_scaled_amd_mxfp8(M, N, K, mfma_nonkdim):
+    """Initialize data for mxfp8 block scaled matmul on AMD CDNA4 (gfx950)"""
+
+    BLOCK_M = 128
+    BLOCK_N = 128
+    BLOCK_K = 128  # mxfp8 uses 128 instead of 256
+    VEC_SIZE = 32  # Each scale covers 32 elements in mxfp8
+    configs = {
+        "BLOCK_M": BLOCK_M,
+        "BLOCK_N": BLOCK_N,
+        "BLOCK_K": BLOCK_K,
+        "num_stages": 2,
+        "num_warps": 8,
+        "mfma_nonkdim": mfma_nonkdim,
+    }
+
+    torch.manual_seed(5)
+
+    # Generate FP8 E4M3 tensors (no packing needed)
+    x = torch.randn((M, K), dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+    w = torch.randn((N, K), dtype=torch.float16, device="cuda").to(torch.float8_e4m3fn)
+
+    # Generate E8M0 scale tensors (8-bit)
+    x_scales = torch.randint(124, 128, (K // VEC_SIZE, M), dtype=torch.uint8, device="cuda")
+    w_scales = torch.randint(124, 128, (K // VEC_SIZE, N), dtype=torch.uint8, device="cuda")
+    x_scales = x_scales.T  # Transpose to (M, K // VEC_SIZE)
+    w_scales = w_scales.T  # Transpose to (N, K // VEC_SIZE)
+
+    # Create preshuffled versions for optimized memory access
+    x_scales_shuffled = shuffle_scales_cdna4_mxfp8(x_scales, configs["mfma_nonkdim"])
+    w_scales_shuffled = shuffle_scales_cdna4_mxfp8(w_scales, configs["mfma_nonkdim"])
+
+    return (
+        x,
+        w,
+        x_scales,
+        w_scales,
+        x_scales_shuffled,
+        w_scales_shuffled,
+        configs,
+    )
+
+
+def shuffle_scales_cdna4_mxfp8(scales: torch.Tensor, mfma_nonkdim: int):
+    """Preshuffle scales for mxfp8 to optimize memory access patterns on CDNA4"""
+    scales_shuffled = scales.clone()
+    sm, sn = scales_shuffled.shape
+
+    # For mxfp8, the shuffling pattern is similar to mxfp4 but adapted for different scale coverage
+    if mfma_nonkdim == 32:
+        # Reorganize for 32x32x64 MFMA instructions
+        scales_shuffled = scales_shuffled.view(sm // 32, 32, sn // 4, 4)
+        scales_shuffled = scales_shuffled.permute(0, 2, 1, 3).contiguous()
+    else:  # mfma_nonkdim == 16
+        # Reorganize for 16x16x128 MFMA instructions
+        scales_shuffled = scales_shuffled.view(sm // 32, 2, 16, sn // 4, 4)
+        scales_shuffled = scales_shuffled.permute(0, 3, 1, 2, 4).contiguous()
+
+    scales_shuffled = scales_shuffled.view(sm // 32, sn * 32)
+    return scales_shuffled
+
+
+@triton.jit
+def block_scaled_matmul_kernel_cdna4_mxfp8(
+    a_ptr, b_ptr, c_ptr, a_scales_ptr, b_scales_ptr, M, N, K,
+    stride_am, stride_ak, stride_bk, stride_bn, stride_ck, stride_cm, stride_cn,
+    stride_asm, stride_ask, stride_bsn, stride_bsk,
+    # Meta-parameters
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    mfma_nonkdim: tl.constexpr
+):
+    """Kernel for computing mxfp8 x mxfp8 matmul on AMD CDNA4.
+    A and B inputs are in FP8 E4M3 format (torch.float8_e4m3fn).
+    A_scales and B_scales are in E8M0 format (uint8).
+    A has shape (M, K), B has shape (K, N) and C has shape (M, N)
+    """
+
+    pid = tl.program_id(axis=0)
+
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    pid_m = pid // num_pid_n
+    pid_n = pid % num_pid_n
+
+    # In mxfp8, each scale covers 32 elements
+    SCALE_GROUP_SIZE: tl.constexpr = 32
+    num_k_iter = tl.cdiv(K, BLOCK_K)
+
+    # Create pointers for first block of A and B input matrices
+    # For FP8, each element is 1 byte (no packing)
+    offs_k = tl.arange(0, BLOCK_K)
+    offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
+    offs_bn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
+    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+
+    # Create pointers for the first block of A and B scales
+    offs_ks_scales = tl.arange(0, BLOCK_K // SCALE_GROUP_SIZE)
+    offs_asm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
+    offs_bsn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
+
+    a_scale_ptrs = a_scales_ptr + (offs_asm[:, None] * stride_asm + offs_ks_scales[None, :] * stride_ask)
+    b_scale_ptrs = b_scales_ptr + (offs_bsn[:, None] * stride_bsn + offs_ks_scales[None, :] * stride_bsk)
+
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k in range(0, num_k_iter):
+        # Load scales (no shuffling in this version)
+        a_scales = tl.load(a_scale_ptrs)
+        b_scales = tl.load(b_scale_ptrs)
+
+        # Load FP8 data
+        a = tl.load(a_ptrs)
+        b = tl.load(b_ptrs)
+
+        # Perform scaled dot product with e4m3 format
+        accumulator += tl.dot_scaled(a, a_scales, "e4m3", b, b_scales, "e4m3")
+
+        # Advance the pointers to the next K block
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+        a_scale_ptrs += (BLOCK_K // SCALE_GROUP_SIZE) * stride_ask
+        b_scale_ptrs += (BLOCK_K // SCALE_GROUP_SIZE) * stride_bsk
+
+    c = accumulator.to(c_ptr.type.element_ty)
+
+    # Write back the block of the output matrix C with masks
+    offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+
+    tl.store(c_ptrs, c, mask=c_mask, cache_modifier=".wt")
+
+
+@triton.jit
+def block_scaled_matmul_kernel_cdna4_mxfp8_preshuffled(
+    a_ptr, b_ptr, c_ptr, a_scales_ptr, b_scales_ptr, M, N, K,
+    stride_am, stride_ak, stride_bk, stride_bn, stride_ck, stride_cm, stride_cn,
+    stride_asm, stride_ask, stride_bsn, stride_bsk,
+    # Meta-parameters
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    mfma_nonkdim: tl.constexpr
+):
+    """Kernel for mxfp8 x mxfp8 matmul with preshuffled scales on AMD CDNA4.
+    Uses preshuffled scale layout for optimized memory access.
+    """
+
+    pid = tl.program_id(axis=0)
+
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    pid_m = pid // num_pid_n
+    pid_n = pid % num_pid_n
+
+    # In mxfp8, each scale covers 32 elements
+    SCALE_GROUP_SIZE: tl.constexpr = 32
+    num_k_iter = tl.cdiv(K, BLOCK_K)
+
+    # Create pointers for first block of A and B input matrices
+    offs_k = tl.arange(0, BLOCK_K)
+    offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
+    offs_bn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
+    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+
+    # Create pointers for preshuffled scales
+    offs_asn = (pid_n * (BLOCK_N // 32) + tl.arange(0, (BLOCK_N // 32))) % N
+    offs_ks = tl.arange(0, BLOCK_K // SCALE_GROUP_SIZE * 32)
+
+    b_scale_ptrs = (b_scales_ptr + offs_asn[:, None] * stride_bsn + offs_ks[None, :] * stride_bsk)
+    offs_asm = (pid_m * (BLOCK_M // 32) + tl.arange(0, (BLOCK_M // 32))) % M
+    a_scale_ptrs = (a_scales_ptr + offs_asm[:, None] * stride_asm + offs_ks[None, :] * stride_ask)
+
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k in range(0, num_k_iter):
+        # Undo the preshuffle to get scales in the right layout
+        if mfma_nonkdim == 32:
+            a_scales = tl.load(a_scale_ptrs).reshape(
+                BLOCK_M // 32, BLOCK_K // SCALE_GROUP_SIZE // 4, 32, 4, 1
+            ).permute(0, 2, 1, 3, 4).reshape(BLOCK_M, BLOCK_K // SCALE_GROUP_SIZE)
+            b_scales = tl.load(b_scale_ptrs).reshape(
+                BLOCK_N // 32, BLOCK_K // SCALE_GROUP_SIZE // 4, 32, 4, 1
+            ).permute(0, 2, 1, 3, 4).reshape(BLOCK_N, BLOCK_K // SCALE_GROUP_SIZE)
+        elif mfma_nonkdim == 16:
+            a_scales = tl.load(a_scale_ptrs).reshape(
+                BLOCK_M // 32, BLOCK_K // SCALE_GROUP_SIZE // 4, 2, 16, 4, 1
+            ).permute(0, 2, 3, 1, 4, 5).reshape(BLOCK_M, BLOCK_K // SCALE_GROUP_SIZE)
+            b_scales = tl.load(b_scale_ptrs).reshape(
+                BLOCK_N // 32, BLOCK_K // SCALE_GROUP_SIZE // 4, 2, 16, 4, 1
+            ).permute(0, 2, 3, 1, 4, 5).reshape(BLOCK_N, BLOCK_K // SCALE_GROUP_SIZE)
+
+        # Load FP8 data
+        a = tl.load(a_ptrs)
+        b = tl.load(b_ptrs, cache_modifier=None)
+
+        # Perform scaled dot product with e4m3 format
+        accumulator += tl.dot_scaled(a, a_scales, "e4m3", b, b_scales, "e4m3")
+
+        # Advance the pointers to the next K block
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+        a_scale_ptrs += BLOCK_K * stride_ask
+        b_scale_ptrs += BLOCK_K * stride_bsk
+
+    c = accumulator.to(c_ptr.type.element_ty)
+
+    # Write back the block of the output matrix C
+    offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+
+    tl.store(c_ptrs, c, mask=c_mask, cache_modifier=".wt")
+
+
 def validate_block_scaled_amd(M, N, K, block_scale_type="mxfp4", mfma_nonkdim=16):
 
     def e8m0_to_f32(x):
@@ -692,6 +912,117 @@ def block_scaled_matmul_amd(x, w, x_scales_triton, w_scales_triton, configs):
     return triton_out
 
 
+def validate_block_scaled_amd_mxfp8(M, N, K, block_scale_type="mxfp8", mfma_nonkdim=16):
+    """Validate mxfp8 block scaled matmul on AMD CDNA4"""
+
+    def e8m0_to_f32(x):
+        x_f32 = 2**((x - 127).to(torch.float32))
+        x_f32[x_f32 == 128] = float("nan")
+        return x_f32
+
+    def run_torch(x, w, x_scales, w_scales, dtype):
+        # Convert FP8 to F32
+        x_f32 = x.to(torch.float32)
+        w_f32 = w.to(torch.float32)
+        # Convert E8M0 scales to F32
+        x_scales = x_scales.repeat_interleave(32, dim=1).to(torch.float32)
+        x_scales_f32 = e8m0_to_f32(x_scales)
+        x_f32 = x_f32 * x_scales_f32
+        w_scales = w_scales.repeat_interleave(32, dim=1).to(torch.float32)
+        w_scales_f32 = e8m0_to_f32(w_scales)
+        w_f32 = w_f32 * w_scales_f32
+        return torch.mm(x_f32, w_f32.T).to(dtype)
+
+    x, w, x_scales, w_scales, x_scales_shuffled, w_scales_shuffled, configs = \
+        initialize_block_scaled_amd_mxfp8(M, N, K, mfma_nonkdim)
+
+    # Test non-preshuffled version
+    triton_out = block_scaled_matmul_amd_mxfp8(x, w, x_scales, w_scales, configs)
+    torch_out = run_torch(x, w, x_scales, w_scales, torch.float32)
+    # FP8 has lower precision, so we need more relaxed tolerances
+    torch.testing.assert_close(torch_out, triton_out, rtol=1e-2, atol=5e-3)
+    print(f"✅ mxfp8 (non-preshuffled) pass, mfma_nonk_dim {mfma_nonkdim}")
+
+    # Test preshuffled version
+    triton_out_shuffled = block_scaled_matmul_amd_mxfp8_preshuffled(
+        x, w, x_scales_shuffled, w_scales_shuffled, configs
+    )
+    torch.testing.assert_close(torch_out, triton_out_shuffled, rtol=1e-2, atol=5e-3)
+    print(f"✅ mxfp8 (preshuffled) pass, mfma_nonk_dim {mfma_nonkdim}")
+
+
+def block_scaled_matmul_amd_mxfp8(x, w, x_scales, w_scales, configs):
+    """Wrapper for mxfp8 kernel without preshuffled scales"""
+    M, K = x.shape
+    N, K_w = w.shape
+    assert K == K_w, f"K dimensions must match: {K} vs {K_w}"
+
+    w = w.T  # Transpose W for kernel
+    triton_out = torch.empty((M, N), device=x.device)
+
+    kernel_kwargs = {}
+    kernel_kwargs["matrix_instr_nonkdim"] = configs["mfma_nonkdim"]
+
+    BLOCK_M = configs["BLOCK_M"]
+    BLOCK_N = configs["BLOCK_N"]
+
+    grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
+
+    block_scaled_matmul_kernel_cdna4_mxfp8[grid](
+        x, w, triton_out, x_scales, w_scales,
+        M, N, K,
+        x.stride(0), x.stride(1),
+        w.stride(0), w.stride(1),
+        0,
+        triton_out.stride(0), triton_out.stride(1),
+        x_scales.stride(0), x_scales.stride(1),
+        w_scales.stride(0), w_scales.stride(1),
+        BLOCK_M, BLOCK_N, configs["BLOCK_K"],
+        configs["mfma_nonkdim"],
+        num_warps=configs["num_warps"],
+        num_stages=configs["num_stages"],
+        **kernel_kwargs
+    )
+
+    return triton_out.to(torch.float32)
+
+
+def block_scaled_matmul_amd_mxfp8_preshuffled(x, w, x_scales_shuffled, w_scales_shuffled, configs):
+    """Wrapper for mxfp8 kernel with preshuffled scales"""
+    M, K = x.shape
+    N, K_w = w.shape
+    assert K == K_w, f"K dimensions must match: {K} vs {K_w}"
+
+    w = w.T  # Transpose W for kernel
+    triton_out = torch.empty((M, N), device=x.device)
+
+    kernel_kwargs = {}
+    kernel_kwargs["matrix_instr_nonkdim"] = configs["mfma_nonkdim"]
+
+    BLOCK_M = configs["BLOCK_M"]
+    BLOCK_N = configs["BLOCK_N"]
+
+    grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
+
+    block_scaled_matmul_kernel_cdna4_mxfp8_preshuffled[grid](
+        x, w, triton_out, x_scales_shuffled, w_scales_shuffled,
+        M, N, K,
+        x.stride(0), x.stride(1),
+        w.stride(0), w.stride(1),
+        0,
+        triton_out.stride(0), triton_out.stride(1),
+        x_scales_shuffled.stride(0), x_scales_shuffled.stride(1),
+        w_scales_shuffled.stride(0), w_scales_shuffled.stride(1),
+        BLOCK_M, BLOCK_N, configs["BLOCK_K"],
+        configs["mfma_nonkdim"],
+        num_warps=configs["num_warps"],
+        num_stages=configs["num_stages"],
+        **kernel_kwargs
+    )
+
+    return triton_out.to(torch.float32)
+
+
 def bench_block_scaled_amd(K, block_scale_type="mxfp4", reps=10, mfma_nonkdim=16):
     assert K % 128 == 0
     M = 8192
@@ -709,6 +1040,31 @@ def bench_block_scaled_amd(K, block_scale_type="mxfp4", reps=10, mfma_nonkdim=16
         _ = block_scaled_matmul_amd(x, w, x_scales_triton, w_scales_triton, configs)
     proton.deactivate(0)
     print("Done benchmarking")
+
+
+def bench_block_scaled_amd_mxfp8(K, block_scale_type="mxfp8", reps=10, mfma_nonkdim=16):
+    """Benchmark mxfp8 block scaled matmul on AMD CDNA4"""
+    assert K % 128 == 0
+    M = 8192
+    N = 8192
+    print(f"mxfp8 Problem Shape = {M}x{N}x{K}, mfma_nonkdim={mfma_nonkdim}")
+
+    x, w, x_scales, w_scales, x_scales_shuffled, w_scales_shuffled, configs = \
+        initialize_block_scaled_amd_mxfp8(M, N, K, mfma_nonkdim)
+
+    print("Benchmarking non-preshuffled version...")
+    proton.activate(0)
+    for _ in range(reps):
+        _ = block_scaled_matmul_amd_mxfp8(x, w, x_scales, w_scales, configs)
+    proton.deactivate(0)
+    print("Done benchmarking non-preshuffled")
+
+    print("Benchmarking preshuffled version...")
+    proton.activate(0)
+    for _ in range(reps):
+        _ = block_scaled_matmul_amd_mxfp8_preshuffled(x, w, x_scales_shuffled, w_scales_shuffled, configs)
+    proton.deactivate(0)
+    print("Done benchmarking preshuffled")
 
 
 if __name__ == "__main__":
@@ -732,9 +1088,14 @@ if __name__ == "__main__":
         if is_cuda():
             validate_block_scaled(8192, 8192, 8192, block_scale_type=args.format)
         elif is_hip_cdna4():
-            assert args.format == "mxfp4", "AMD tutorial only supports mxpf4 format currently"
-            validate_block_scaled_amd(8192, 8192, 8192, block_scale_type=args.format, mfma_nonkdim=16)
-            validate_block_scaled_amd(8192, 8192, 8192, block_scale_type=args.format, mfma_nonkdim=32)
+            if args.format == "mxfp4":
+                validate_block_scaled_amd(8192, 8192, 8192, block_scale_type=args.format, mfma_nonkdim=16)
+                validate_block_scaled_amd(8192, 8192, 8192, block_scale_type=args.format, mfma_nonkdim=32)
+            elif args.format == "mxfp8" and supports_mxfp8_amd():
+                validate_block_scaled_amd_mxfp8(8192, 8192, 8192, block_scale_type=args.format, mfma_nonkdim=16)
+                validate_block_scaled_amd_mxfp8(8192, 8192, 8192, block_scale_type=args.format, mfma_nonkdim=32)
+            else:
+                print(f"⛔ Format {args.format} is not supported on AMD CDNA4")
 
         if args.bench:
             proton.start("block_scaled_matmul", hook="triton")
@@ -743,7 +1104,11 @@ if __name__ == "__main__":
                 if is_cuda():
                     bench_block_scaled(K, reps=10000, block_scale_type=args.format)
                 elif is_hip_cdna4():
-                    bench_block_scaled_amd(K, reps=10000, block_scale_type=args.format, mfma_nonkdim=16)
-                    bench_block_scaled_amd(K, reps=10000, block_scale_type=args.format, mfma_nonkdim=32)
+                    if args.format == "mxfp4":
+                        bench_block_scaled_amd(K, reps=10000, block_scale_type=args.format, mfma_nonkdim=16)
+                        bench_block_scaled_amd(K, reps=10000, block_scale_type=args.format, mfma_nonkdim=32)
+                    elif args.format == "mxfp8" and supports_mxfp8_amd():
+                        bench_block_scaled_amd_mxfp8(K, reps=10000, block_scale_type=args.format, mfma_nonkdim=16)
+                        bench_block_scaled_amd_mxfp8(K, reps=10000, block_scale_type=args.format, mfma_nonkdim=32)
             proton.finalize()
             show_profile("block_scaled_matmul")
