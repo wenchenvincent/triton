@@ -494,12 +494,8 @@ def bench_block_scaled(K, block_scale_type="nvfp4", reps=10, warmup_reps=10):
 def show_profile(profile_name):
     import triton.profiler.viewer as proton_viewer
 
-    # Only use time metrics for AMD GPUs as they don't provide flops metric
-    if is_hip_cdna4():
-        metric_names = ["time/ms"]
-    else:
-        metric_names = ["time/ms"]
-        metric_names = ["tflop/s"] + metric_names
+    # Try to use FLOPS metrics if available
+    metric_names = ["time/ms", "tflop/s"]
 
     file_name = f"{profile_name}.hatchet"
     try:
@@ -507,8 +503,8 @@ def show_profile(profile_name):
         proton_viewer.print_tree(tree, metrics)
     except RuntimeError as e:
         if "Metric" in str(e) and "not found" in str(e):
-            # Fallback to just time metrics if other metrics not available
-            print(f"Note: Some metrics not available, showing time only")
+            # Fallback to just time metrics if FLOPS not available
+            print(f"Note: FLOPS metrics not available, showing time only")
             metric_names = ["time/ms"]
             tree, metrics = proton_viewer.parse(metric_names, file_name)
             proton_viewer.print_tree(tree, metrics)
@@ -1052,7 +1048,13 @@ def bench_block_scaled_amd(K, block_scale_type="mxfp4", reps=10, mfma_nonkdim=16
 
     proton.activate(0)
     for _ in range(reps):
-        _ = block_scaled_matmul_amd(x, w, x_scales_triton, w_scales_triton, configs)
+        # Add FLOPS metadata for profiling
+        flops = 2 * M * N * K  # 2 ops per FMA
+        # For mxfp4: packed data, K is already in elements
+        bytes_moved = (M * K // 2) + (N * K // 2) + (M * N * 2)  # A + B + C (C is fp16)
+        with proton.scope(f"mxfp4 [M={M}, N={N}, K={K}, mfma={mfma_nonkdim}]",
+                          {"flops": flops, "bytes": bytes_moved}):
+            _ = block_scaled_matmul_amd(x, w, x_scales_triton, w_scales_triton, configs)
     proton.deactivate(0)
     print("Done benchmarking")
 
@@ -1070,14 +1072,24 @@ def bench_block_scaled_amd_mxfp8(K, block_scale_type="mxfp8", reps=10, mfma_nonk
     print("Benchmarking non-preshuffled version...")
     proton.activate(0)
     for _ in range(reps):
-        _ = block_scaled_matmul_amd_mxfp8(x, w, x_scales, w_scales, configs)
+        # Add FLOPS metadata for profiling
+        flops = 2 * M * N * K  # 2 ops per FMA
+        bytes_moved = (M * K) + (N * K) + (M * N * 2)  # A + B + C (A,B are fp8, C is fp16)
+        with proton.scope(f"mxfp8_non_preshuffled [M={M}, N={N}, K={K}, mfma={mfma_nonkdim}]",
+                          {"flops": flops, "bytes": bytes_moved}):
+            _ = block_scaled_matmul_amd_mxfp8(x, w, x_scales, w_scales, configs)
     proton.deactivate(0)
     print("Done benchmarking non-preshuffled")
 
     print("Benchmarking preshuffled version...")
     proton.activate(0)
     for _ in range(reps):
-        _ = block_scaled_matmul_amd_mxfp8_preshuffled(x, w, x_scales_shuffled, w_scales_shuffled, configs)
+        # Add FLOPS metadata for profiling
+        flops = 2 * M * N * K  # 2 ops per FMA
+        bytes_moved = (M * K) + (N * K) + (M * N * 2)  # A + B + C (A,B are fp8, C is fp16)
+        with proton.scope(f"mxfp8_preshuffled [M={M}, N={N}, K={K}, mfma={mfma_nonkdim}]",
+                          {"flops": flops, "bytes": bytes_moved}):
+            _ = block_scaled_matmul_amd_mxfp8_preshuffled(x, w, x_scales_shuffled, w_scales_shuffled, configs)
     proton.deactivate(0)
     print("Done benchmarking preshuffled")
 
